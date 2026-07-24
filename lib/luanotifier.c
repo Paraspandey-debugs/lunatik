@@ -19,11 +19,15 @@
 #include <linux/vt_kern.h>
 #include <linux/vt.h>
 #endif
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+#include "luavc.h"
+#endif
 
 #include <lunatik.h>
 
 typedef int (*luanotifier_register_t)(struct notifier_block *nb);
-typedef int (*luanotifier_handler_t)(lua_State *L, void *data);
+struct luanotifier_s;
+typedef int (*luanotifier_handler_t)(lua_State *L, struct luanotifier_s *notifier, void *data);
 
 /***
 * Represents a kernel notifier object.
@@ -38,23 +42,34 @@ typedef struct luanotifier_s {
 	lunatik_object_t *runtime;
 	luanotifier_handler_t handler;
 	luanotifier_register_t unregister;
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+	lunatik_object_t *vc;
+#endif
 } luanotifier_t;
 
 static int luanotifier_handler(lua_State *L, luanotifier_t *notifier, unsigned long event, void *data)
 {
 	int nargs = 1; /* event */
+	int ret;
 
 	if (lunatik_getregistry(L, notifier) != LUA_TFUNCTION)
 		return NOTIFY_DONE; /* callback removed by stop() — silent no-op */
 
 	lua_pushinteger(L, (lua_Integer)event);
-	nargs += notifier->handler(L, data);
+	nargs += notifier->handler(L, notifier, data);
 	if (lua_pcall(L, nargs, 1, 0) != LUA_OK) { /* callback(event, ...) */
 		pr_err("%s\n", lua_tostring(L, -1));
-		return NOTIFY_OK;
+		ret = NOTIFY_OK;
+		goto out;
 	}
 
-	return lua_tointeger(L, -1);
+	ret = lua_tointeger(L, -1);
+out:
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+	if (notifier->vc)
+		luavc_clear(notifier->vc);
+#endif
+	return ret;
 }
 
 static int luanotifier_call(struct notifier_block *nb, unsigned long event, void *data)
@@ -79,6 +94,10 @@ static void luanotifier_release(void *private)
 	 * so unregister_*_notifier can safely sleep on synchronize_rcu */
 	if (notifier->unregister)
 		notifier->unregister(&notifier->nb);
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+	if (notifier->vc)
+		lunatik_detach(notifier->runtime, notifier, vc);
+#endif
 	if (notifier->runtime) /* NULL if checkruntime errored in init */
 		lunatik_putobject(notifier->runtime);
 }
@@ -117,7 +136,7 @@ static int luanotifier_##name(lua_State *L)					\
 static const lunatik_class_t luanotifier_process_class;
 static const lunatik_class_t luanotifier_hardirq_class;
 
-static int luanotifier_netdevice_handler(lua_State *L, void *data)
+static int luanotifier_netdevice_handler(lua_State *L, luanotifier_t *notifier, void *data)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(data);
 
@@ -139,7 +158,7 @@ static int luanotifier_netdevice_handler(lua_State *L, void *data)
 LUANOTIFIER_NEWCHAIN(netdevice, &luanotifier_process_class);
 
 #ifdef CONFIG_VT
-static int luanotifier_keyboard_handler(lua_State *L, void *data)
+static int luanotifier_keyboard_handler(lua_State *L, luanotifier_t *notifier, void *data)
 {
 	struct keyboard_notifier_param *param = (struct keyboard_notifier_param *)data;
 
@@ -163,13 +182,18 @@ static int luanotifier_keyboard_handler(lua_State *L, void *data)
 */
 LUANOTIFIER_NEWCHAIN(keyboard,  &luanotifier_hardirq_class);
 
-static int luanotifier_vt_handler(lua_State *L, void *data)
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+static int luanotifier_vt_handler(lua_State *L, luanotifier_t *notifier, void *data)
 {
 	struct vt_notifier_param *param = data;
 
-	lua_pushinteger(L, param->c);
-	lua_pushinteger(L, param->vc->vc_num);
-	return 2;
+	if (lunatik_getregistry(L, notifier->vc) != LUA_TUSERDATA) {
+		pr_err("couldn't find vc object\n");
+		return 0;
+	}
+	lunatik_object_t *object = lunatik_toobject(L, -1);
+	luavc_reset(object, param->vc, param->c);
+	return 1;
 }
 
 /***
@@ -177,21 +201,23 @@ static int luanotifier_vt_handler(lua_State *L, void *data)
 * Only available when the kernel is built with `CONFIG_VT`.
 *
 * @function vterm
-* @tparam function callback invoked as `callback(event, c, vc_num)` —
-*   `event` is a `linux.vt` code, `c` is the character value, and
-*   `vc_num` is the virtual console number. Returns a `linux.notify`
-*   status code.
+* @tparam function callback invoked as `callback(event, vc)` —
+*   `event` is a `linux.vt` code, `vc` is the Virtual Console userdata object.
+*   Returns a `linux.notify` status code.
 * @treturn notifier
 * @within notifier
 */
 LUANOTIFIER_NEWCHAIN(vt, &luanotifier_hardirq_class);
+#endif
 #endif
 
 static const luaL_Reg luanotifier_lib[] = {
 	{"netdevice", luanotifier_netdevice},
 #ifdef CONFIG_VT
 	{"keyboard", luanotifier_keyboard},
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
 	{"vterm", luanotifier_vt},
+#endif
 #endif
 	{NULL, NULL}
 };
@@ -236,7 +262,19 @@ static int luanotifier_new(lua_State *L, luanotifier_register_t register_fn, lua
 
 	lunatik_registerobject(L, 1, object);
 
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+	if (register_fn == register_vt_notifier) {
+		luavc_attach(L, notifier, vc);
+	} else {
+		notifier->vc = NULL;
+	}
+#endif
+
 	if (register_fn(&notifier->nb) != 0) {
+#if IS_REACHABLE(CONFIG_LUNATIK_VC)
+		if (notifier->vc)
+			lunatik_detach(notifier->runtime, notifier, vc);
+#endif
 		lunatik_unregisterobject(L, object);
 		luaL_error(L, "couldn't create notifier");
 	}

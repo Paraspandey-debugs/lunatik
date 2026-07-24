@@ -45,7 +45,16 @@ config LUNATIK_NOTIFIER
 	help
 	  Support for kernel notifiers in Lua. The `keyboard` and `vterm`
 	  chains are compiled in only when the kernel is built with VT
-	  support; `netdevice` is always available.
+	  support; `vterm` additionally requires `LUNATIK_VC` to be
+	  reachable (see IS_REACHABLE handling in luanotifier.c).
+	  `netdevice` is always available.
+
+config LUNATIK_VC
+	tristate "Lunatik VC (Virtual Console) Support"
+	depends on VT
+	default m
+	help
+	  Virtual Console (vc_data) access support for Lua scripts.
 
 config LUNATIK_SOCKET
 	tristate "Lunatik Socket Support"
